@@ -644,3 +644,45 @@ _5. Flaky and environment-dependent patterns_
 | 10 | **Hermeticity.** Resolve `examples/` relative to the source tree rather than the cwd (WorkflowParserTest, ProjectRoleTest). Replace GNU-only `stat -c` (ResidentTokenTest:109). Check the exit codes of fixture `ln`/`git` calls (KleisSpecTest:335, CheckoutTest:248). Remove the `createTempDir` leaks (KleisTest:189 and others). Freeze the clock in the date-sensitive test (ResidentTest:318). Move taxis cleanup into `finally`. | Low |
 | 11 | **Offline Kleis HTTP tests.** Use a stub HTTP server for `fetchSetup`/`caBundle`/`setupBundle`/`revokeId` and the successful-derive branch of `prepareFor`. | Medium (needs a small stub server helper, which could be shared with PRs 4 and 5). |
 | 12 | **Speed.** Share one migrated template schema and `CREATE SCHEMA ... ` by cloning it, or run the migrations once and `TRUNCATE` between tests, for the roughly 150 PostgreSQL tests. Build CheckoutTest's bare-repo fixture once and copy it per test. | Medium |
+
+---
+
+## Measured run: status (2026-12-06)
+
+The tests were not timed. The build environment was set up from scratch (toolchain, C wrappers, libpq, a local PostgreSQL 15). The first `lake -R build` reached about job 400 of 787 before the task budget ran out, so the suite never ran. Earlier runs on the same sandbox setup recorded 1053–1055 passed, 0 failed and 27 skipped (the 27 need taxis). The slow-test predictions in section 0 above (ReattachTest about 6–10 s of fixed sleeps, CheckoutTest git spawns, `withTempData` creating a schema for every test) come from reading the code. A follow-up run should time the suite with the pty timestamping runner described below.
+
+### Notes from the timing attempt
+
+# orchestra test-suite timing — 2026-12-06 (INCOMPLETE: stopped on budget)
+
+## Status
+I stopped before the test suite ran. When I stopped, `lake -R build` was still running in the background (detached, at about job 363/400 after roughly 9.5 min).
+No build times are final. No test durations were measured. Progress and the result are written to
+/tmp/build.marker (a line per step plus DONE) and /tmp/build1.log / /tmp/build2.log (orchestraTest).
+
+## Environment prepared (all working)
+- elan had no toolchain. The first `lake`/`elan` call installed v4.31.0 into ~/.elan by itself.
+- Deps: the shallow fetch-by-commit loop from building-orchestra-in-the-sandbox.md fetched all 9 git packages in 13 s.
+- Debian bookworm debs over https into /tmp/sys: 46 packages (C headers, libstdc++-12-dev, libpq-dev/libpq5,
+  postgresql-15 and postgresql-client-15 with their libs). Wrappers are in /tmp/bin: cc, gcc, c++ (clang with -isystem), ar -> llvm-ar,
+  and a fake pkg-config. The build script is /tmp/scripts/build.sh.
+- PostgreSQL 15.18 is running from /tmp/pgdata (initdb -U testuser --auth=trust, pg_ctl -o "-k /tmp -h localhost").
+  The testuser password is set and the orchestra_test database exists. There were no missing shared libs.
+- libpq-only dir for the test binary: /tmp/pq.
+- Timestamping runner: /tmp/scripts/ts.py <log> <cmd...>. It runs the child under a pty so the child's stdout is line-buffered;
+  a plain pipe would block-buffer Lean's stdout and destroy the per-line timing.
+
+## To finish (after DONE appears in /tmp/build.marker)
+    cd /task/work && ORCHESTRA_TEST_DATABASE_URL=postgresql://testuser:secret@localhost:5432/orchestra_test \
+      LD_LIBRARY_PATH=/tmp/pq python3 -I /tmp/scripts/ts.py /tmp/test-run.log .lake/build/bin/orchestraTest
+A test's duration is the gap between its line and the line before it.
+
+## Static findings (from source, not measured)
+- withTempData (OrchestraTest/TestM.lean:113-140) costs per test: CREATE SCHEMA and DROP SCHEMA CASCADE, each on a fresh
+  connection, plus creating and removing a /tmp dir.
+- Fixed sleeps are concentrated in OrchestraTest/ReattachTest.lean:
+  - IO.sleep: 115, 129, 205 (300 ms), 207 (500 ms), 226 (100 ms), 401 (500 ms), 414, 419, 579, 585, 590 (300 ms each), 615 (1000 ms), 625 (2500 ms).
+  - Shell children that sleep: line 54 (sleep 1), 81 (5 x 0.3 s), 153 (0.7 s), 159 (6 x 0.3 s), 562 (0.5 s).
+  - Together that is at least about 9-10 s of fixed waiting in this module.
+- OrchestraTest/ResidentFeedTest.lean:477 has IO.sleep 500 (a polling loop).
+- Previous runs recorded 1053-1055 passed, 0 failed, 27 skipped (27 = taxis-backed tests, which need ORCHESTRA_TEST_TAXIS_URL/TOKEN).
