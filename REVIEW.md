@@ -51,3 +51,10 @@ One remaining path lets an agent run code or overwrite files on the daemon side.
 `RepoHardeningTest` (13 tests) covers the hooks/fsmonitor control, the pins, the config rewrite, the tampered object, merger validation from the copy, the env scrub and pod unpack. It is missing:
 - symlinks inside `.git` (finding 1);
 - an archive whose members aren't prefixed with `./` (finding 2).
+
+## Note: commit on this branch outside the review
+To make this branch pass `.agent/validation.sh`, it also carries a fix to master's `Orchestra/Server.lean`, which is not part of #236. Before the fix, `Server.start`'s shutdown:
+- returned before the accept loop had dropped the listening socket, so `start_releasesItsPort*` failed in about 20% of runs;
+- woke that loop with a connection of its own, which sometimes crashed the test binary with a segfault. The crash is a race in the Lean runtime's libuv binding (`lean_uv_tcp_listen`'s connection callback runs while the socket is being finalized).
+
+Shutdown now repeats `cancelAccept` until the loop has finished, with a 2 s bound, and makes no connection of its own. In 150 runs of the three port tests: master had about 20% assertion failures and about 9% segfaults; this branch had none of either. The full suite gives 1077 passed, 0 failed, 27 skipped. Worth a PR of its own.
