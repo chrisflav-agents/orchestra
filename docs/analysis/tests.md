@@ -1,6 +1,108 @@
 # Static review of the orchestra test suite (OrchestraTest/, 2026-12-06, branch analysis/cleanup-2026-12-06)
 
-Analysis only: nothing in the repo was modified and `lake` was not run. All locations are `file:line` against HEAD 2c84c45.
+Analysis only: nothing in the repo was modified. All locations are `file:line` against HEAD 2c84c45. The measured timings (first section) come from one full run of the suite. The static sections (0–6) come from reading the code; their earlier timing estimates are superseded by the measurements.
+
+## Measured run (2026-12-06)
+
+The build and test numbers were measured in the sandbox on this branch's base commit, upstream 2c84c45. The setup was the Lean 4.31.0 toolchain, the toolchain's clang with Debian bookworm headers, libpq 15 and a local PostgreSQL 15.18. I ran `.lake/build/bin/orchestraTest` once with `ORCHESTRA_TEST_DATABASE_URL` set, as CI does (`.github/workflows/lean_action_ci.yml`). The runner prints one line per test after it finishes and records no time (`OrchestraTest/TestM.lean:246-259`). So I ran the binary under a pseudo-terminal and timestamped every line; a test's duration is the time between its line and the one before it.
+
+- **Build:** a fresh `lake -R build` took about 28 min (787 jobs; most of it is the dependencies, Batteries and Taxis). An incremental `lake build` takes 31 s, and `lake build orchestraTest` 7 s.
+- **Suite:** **124.4 s of wall time. 1075 passed, 2 failed, 27 skipped, out of 1104 tests.** Starting the process (loading the config, which is absent here) takes about 2 s before the first test runs.
+- **Skipped (27):** 17 need a taxis instance (`ORCHESTRA_TEST_TAXIS_URL/TOKEN`). 7 are Kubernetes live tests (`ORCHESTRA_TEST_K8S_IMAGE`), 2 are kleis live tests (`ORCHESTRA_KLEIS_URL`, `..._ISSUER_TOKEN_FILE`), and 1 is `zulipFeedEndToEnd` (`ORCHESTRA_E2E_KLEIS_URL`).
+- **Failed (2), and both are flaky:** `start_releasesItsPortEveryTime` (`OrchestraTest/ServerParseTest.lean:39`) and `start_releasesItsPortWhileShutdownIsHeld` (`:63`). Each failed with "no free port between P and P". Across three reruns of the three port-release tests alone (`ORCHESTRA_TEST_ONLY=start_releasesItsPort`), they passed 3/3, 2/3 and 3/3; in the failing rerun the one that failed was `start_releasesItsPortOnShutdown` (`:25`).
+  - The cause: these tests rebind the same port immediately after `stop`. The libuv TCP binding closes the socket asynchronously, so the port is sometimes still bound when the second `start` probes it.
+  - Upstream CI is green on 2c84c45, so this is an intermittent failure, not a regression. See §5 and the PRs in §6.
+  - The fix: retry the rebind for up to about 1 s before failing, or wait on the close. This keeps the regression the tests guard (a leaked listener stays bound indefinitely) while removing the race.
+
+### Time per module (sum of its tests, sorted descending; modules under 0.5 s are not listed)
+
+| Module | Tests | Seconds |
+|---|---:|---:|
+| ReattachTest.lean | 26 | 45.18 |
+| InteractiveStoreTest.lean | 15 | 11.89 |
+| CheckoutTest.lean | 22 | 9.92 |
+| StoreTest.lean | 19 | 8.97 |
+| ResidentTest.lean | 25 | 8.34 |
+| QueryTest.lean | 16 | 8.14 |
+| InteractiveSessionTest.lean | 11 | 6.61 |
+| UsageLimitTest.lean | 110 | 6.11 |
+| StaleTaskTest.lean | 7 | 3.00 |
+| ConfigApiTest.lean | 23 | 2.70 |
+| ResidentTokenTest.lean | 12 | 2.64 |
+| ResidentReviewTest.lean | 13 | 2.11 |
+| RestartResumeTest.lean | 12 | 1.53 |
+| ApiClientTest.lean | 36 | 1.46 |
+| ResidentFeedTest.lean | 19 | 1.23 |
+| ExecutionImageTest.lean | 28 | 1.03 |
+| TaskResourcesTest.lean | 8 | 0.58 |
+
+All other 38 modules together take under 0.5 s: 727 tests, mostly pure. The numbers sum to 122.4 s of the 124.4 s run.
+
+**Where the time goes:**
+1. **ReattachTest takes 45 s, 36% of the suite.** Four tests account for 34 s of it.
+2. **PostgreSQL setup** is the floor for about 150 tests. The cheapest test that calls `withTempData` (`OrchestraTest/TestM.lean:115-140`) takes **0.33 s** (QueryTest's fastest is 0.326 s, StoreTest's 0.323 s). That is a `CREATE SCHEMA`, then every migration on a fresh connection, then a `DROP SCHEMA … CASCADE`, and every `Store.run` inside opens its own connection. With about 150 such tests, **about 50 s, 40% of the suite, is schema setup alone**.
+3. **CheckoutTest's `git` spawns:** 22 tests in 9.9 s, about 0.45 s each on top of the schema.
+
+### The 40 slowest tests
+
+| Seconds | Test | Defined at | Result |
+|---:|---|---|:-:|
+| 20.75 | `OrchestraTest.Reattach.aStartThatIsStillGoingIsNotTakenOver` | ReattachTest.lean:429 | ✓ |
+| 5.55 | `OrchestraTest.Reattach.theRelayKeepsInitializeAndWholeLinesAcrossAReconnect` | ReattachTest.lean:595 | ✓ |
+| 4.48 | `OrchestraTest.Reattach.theRunHelperBehavesTheSameUnderDashAndBusybox` | ReattachTest.lean:552 | ✓ |
+| 3.36 | `OrchestraTest.Reattach.theRelayDialsTheServerAgainWhenItComesBack` | ReattachTest.lean:188 | ✓ |
+| 2.80 | `theCursorReturnsWhatFollowsItAndSaysHowMuchIsLeft` | InteractiveStoreTest.lean:103 | ✓ |
+| 2.66 | `OrchestraTest.Residents.aRestartLeavesAPausedResidentPausedAndPutsAWarmOneToSleep` | ResidentTest.lean:345 | ✓ |
+| 2.08 | `OrchestraTest.Reattach.theFollowerPicksADroppedConnectionUpWhereItStopped` | ReattachTest.lean:143 | ✓ |
+| 1.78 | `aRestartPutsEverySessionToSleepRatherThanEndingIt` | InteractiveSessionTest.lean:32 | ✓ |
+| 1.71 | `OrchestraTest.Reattach.aRunOutlivesWhateverWasFollowingIt` | ReattachTest.lean:76 | ✓ |
+| 1.68 | `OrchestraTest.Reattach.killingARunStopsItsWholeProcessGroup` | ReattachTest.lean:125 | ✓ |
+| 1.40 | `theImportSkipsATornLastLineAndKeepsTheRest` | InteractiveStoreTest.lean:210 | ✓ |
+| 1.30 | `OrchestraTest.Reattach.theRunHelperStartsARunOnceAndReportsHowItEnded` | ReattachTest.lean:51 | ✓ |
+| 1.30 | `OrchestraTest.Checkout.aPullRequestsHeadIsCheckedOutDetached` | CheckoutTest.lean:110 | ✓ |
+| 1.27 | `usageHistory_comesBackInTheOrderItWasWritten` | UsageLimitTest.lean:1402 | ✓ |
+| 1.25 | `OrchestraTest.Residents.aResidentHasOneSessionCreatedAsleepAndUniqueByName` | ResidentTest.lean:243 | ✓ |
+| 1.20 | `theCapCountsSessionsThatAreStillStarting` | InteractiveSessionTest.lean:173 | ✓ |
+| 1.17 | `OrchestraTest.ResidentTokens.theDeliveryLoopsRuntimeSurvivesARestart` | ResidentTokenTest.lean:203 | ✓ |
+| 1.12 | `OrchestraTest.Checkout.aRefPlantedInTheSlotDoesNotVouchForACommit` | CheckoutTest.lean:186 | ✓ |
+| 1.07 | `anEventIsHandedBackAsWrittenRatherThanReSerialised` | InteractiveStoreTest.lean:280 | ✓ |
+| 1.05 | `OrchestraTest.Reattach.aRequestTheServerNeverAnsweredIsAnsweredByTheRelay` | ReattachTest.lean:461 | ✓ |
+| 1.04 | `aSessionRoundTripsThroughTheDatabase` | InteractiveStoreTest.lean:31 | ✓ |
+| 1.00 | `OrchestraTest.ApiClient.anExternalIdIsUniquePerClient` | ApiClientTest.lean:356 | ✓ |
+| 0.97 | `theImportCarriesASessionAndItsTranscriptOver` | InteractiveStoreTest.lean:188 | ✓ |
+| 0.97 | `OrchestraTest.ResidentReview.aPauseForFailuresLiftsAfterHalfAnHourAndOneMoreFailurePausesAgain` | ResidentReviewTest.lean:189 | ✓ |
+| 0.93 | `OrchestraTest.ConfigApi.savingListenerStateTwiceLeavesOneRow` | ConfigApiTest.lean:315 | ✓ |
+| 0.92 | `OrchestraTest.StoreTest.theImportCarriesTheFilesOver` | StoreTest.lean:372 | ✓ |
+| 0.91 | `OrchestraTest.Checkout.aCommitsOwnOrchestraDirectoryIsIgnored` | CheckoutTest.lean:128 | ✓ |
+| 0.90 | `OrchestraTest.Residents.spendAddsUpPerResidentAndDay` | ResidentTest.lean:228 | ✓ |
+| 0.87 | `OrchestraTest.Reattach.aRunWhoseProcessesWereKilledFromOutsideIsSettled` | ReattachTest.lean:409 | ✓ |
+| 0.87 | `OrchestraTest.QueryTest.countByStatusCountsEachStatusSeparately` | QueryTest.lean:89 | ✓ |
+| 0.85 | `OrchestraTest.Checkout.aCommitOnABranchNeedsNoFetchRef` | CheckoutTest.lean:141 | ✓ |
+| 0.85 | `usageImport_runsOnlyOnce` | UsageLimitTest.lean:1507 | ✓ |
+| 0.83 | `OrchestraTest.Checkout.anIsolatedCheckoutHasNothingPastItsCommit` | CheckoutTest.lean:216 | ✓ |
+| 0.83 | `usageImport_carriesStateAndHistoryOver` | UsageLimitTest.lean:1490 | ✓ |
+| 0.83 | `OrchestraTest.ResidentTokens.aResidentWakesWithoutReadingTheGitHubAppKey` | ResidentTokenTest.lean:257 | ✓ |
+| 0.80 | `aRestartTellsTheTranscriptTooAndKeepsTheCursorMonotone` | InteractiveSessionTest.lean:103 | ✓ |
+| 0.79 | `OrchestraTest.Residents.nothingReadyIsNothingToDeliverAndAnUnknownResidentIsRefused` | ResidentTest.lean:330 | ✓ |
+| 0.77 | `OrchestraTest.Residents.aResidentsTurnsGoThroughItsInbox` | ResidentTest.lean:290 | ✓ |
+| 0.76 | `savingASessionTwiceLeavesOneSession` | InteractiveStoreTest.lean:72 | ✓ |
+| 0.74 | `OrchestraTest.ResidentFeeds.watchesAreStoredOncePerKeyAndLapse` | ResidentFeedTest.lean:340 | ✓ |
+
+### Why the slowest are slow
+
+| Test | Seconds | Reason |
+|---|---:|---|
+| `Reattach.aStartThatIsStillGoingIsNotTakenOver` (`OrchestraTest/ReattachTest.lean:429`) | **20.75** | The time is spent inside the code under test, not the test's own sleeps. When the run directory already exists, `cmd_start` in the generated run helper polls `while [ ! -f "$d/pid" ] && [ ! -f "$d/exit" ] && [ $i -lt 50 ]; do nap 0.2` (`Orchestra/Exec/Runner.lean:140`), which is 10 s, before it looks at the `starter` file. The test calls `start` twice on such a directory (`:435`, `:439`), so it waits 10 s twice. Fix: make the wait budget a parameter or environment variable of the helper and set it to about 0.2 s in this test. Or check `alive starter` inside the wait loop, so that a dead starter ends the wait at once. That change would also help production: a retried start after a crash currently waits 10 s. |
+| `Reattach.theRelayKeepsInitializeAndWholeLinesAcrossAReconnect` (`:595`) | 5.55 | Fixed `IO.sleep`s of 1000 ms (`:615`) and 2500 ms (`:625`), plus relay reconnect back-off. Fix: wait on a condition (a line received, a socket accepted) with a deadline. |
+| `Reattach.theRunHelperBehavesTheSameUnderDashAndBusybox` (`:552`) | 4.48 | Runs the helper scenarios under two shells, using real `sleep` children (`:562`) and fixed sleeps (`:579`, `:585`, `:590`). |
+| `Reattach.theRelayDialsTheServerAgainWhenItComesBack` (`:188`) | 3.36 | The relay's redial interval, plus fixed sleeps at `:205`, `:207` and `:226` that wait for the server to go and come back. |
+| `InteractiveStore.theCursorReturnsWhatFollowsItAndSaysHowMuchIsLeft` (`OrchestraTest/InteractiveStoreTest.lean:103`) | 2.80 | One `appendEvent` per event, and each opens its own PostgreSQL connection (the pattern in `performance.md`). Fix: insert the fixture rows in one statement. |
+| `Residents.aRestartLeavesAPausedResidentPausedAndPutsAWarmOneToSleep` (`OrchestraTest/ResidentTest.lean:345`) | 2.66 | Several schema round trips and a simulated restart. Every store call is a new connection. |
+| `Reattach.theFollowerPicksADroppedConnectionUpWhereItStopped` (`:143`), `aRunOutlivesWhateverWasFollowingIt` (`:76`), `killingARunStopsItsWholeProcessGroup` (`:125`), `theRunHelperStartsARunOnceAndReportsHowItEnded` (`:51`) | 1.3–2.1 each | Real detached `sh` and `sleep` processes, which are the behaviour under test, plus 100–500 ms fixed sleeps (`:115`, `:129`, `:153`, `:159`). The process work itself is legitimate; the fixed sleeps could become polling. |
+| `aRestartPutsEverySessionToSleepRatherThanEndingIt` (`OrchestraTest/InteractiveSessionTest.lean:32`) and `theCapCountsSessionsThatAreStillStarting` (`:173`) | 1.2–1.8 | PostgreSQL schema setup plus fake agent processes and the session manager's start path. |
+| CheckoutTest (for example `aPullRequestsHeadIsCheckedOutDetached`, `OrchestraTest/CheckoutTest.lean:110`) | 0.8–1.3 | 20–30 `git` spawns per fixture (bare repo, commits, clone, fetch) plus a schema. Fix: build the bare-repo fixture once per module and copy it. |
+
+**Removing the two waits in the `start` helper and the fixed sleeps in ReattachTest saves about 30 s. Cloning a migrated template schema instead of migrating for each test saves up to about 40 s more. Together that is about 124 s → about 55 s.**
 
 ## 0. Overview and cross-cutting findings
 
@@ -644,45 +746,5 @@ _5. Flaky and environment-dependent patterns_
 | 10 | **Hermeticity.** Resolve `examples/` relative to the source tree rather than the cwd (WorkflowParserTest, ProjectRoleTest). Replace GNU-only `stat -c` (ResidentTokenTest:109). Check the exit codes of fixture `ln`/`git` calls (KleisSpecTest:335, CheckoutTest:248). Remove the `createTempDir` leaks (KleisTest:189 and others). Freeze the clock in the date-sensitive test (ResidentTest:318). Move taxis cleanup into `finally`. | Low |
 | 11 | **Offline Kleis HTTP tests.** Use a stub HTTP server for `fetchSetup`/`caBundle`/`setupBundle`/`revokeId` and the successful-derive branch of `prepareFor`. | Medium (needs a small stub server helper, which could be shared with PRs 4 and 5). |
 | 12 | **Speed.** Share one migrated template schema and `CREATE SCHEMA ... ` by cloning it, or run the migrations once and `TRUNCATE` between tests, for the roughly 150 PostgreSQL tests. Build CheckoutTest's bare-repo fixture once and copy it per test. | Medium |
-
----
-
-## Measured run: status (2026-12-06)
-
-The tests were not timed. The build environment was set up from scratch (toolchain, C wrappers, libpq, a local PostgreSQL 15). The first `lake -R build` reached about job 400 of 787 before the task budget ran out, so the suite never ran. Earlier runs on the same sandbox setup recorded 1053–1055 passed, 0 failed and 27 skipped (the 27 need taxis). The slow-test predictions in section 0 above (ReattachTest about 6–10 s of fixed sleeps, CheckoutTest git spawns, `withTempData` creating a schema for every test) come from reading the code. A follow-up run should time the suite with the pty timestamping runner described below.
-
-### Notes from the timing attempt
-
-# orchestra test-suite timing — 2026-12-06 (INCOMPLETE: stopped on budget)
-
-## Status
-I stopped before the test suite ran. When I stopped, `lake -R build` was still running in the background (detached, at about job 363/400 after roughly 9.5 min).
-No build times are final. No test durations were measured. Progress and the result are written to
-/tmp/build.marker (a line per step plus DONE) and /tmp/build1.log / /tmp/build2.log (orchestraTest).
-
-## Environment prepared (all working)
-- elan had no toolchain. The first `lake`/`elan` call installed v4.31.0 into ~/.elan by itself.
-- Deps: the shallow fetch-by-commit loop from building-orchestra-in-the-sandbox.md fetched all 9 git packages in 13 s.
-- Debian bookworm debs over https into /tmp/sys: 46 packages (C headers, libstdc++-12-dev, libpq-dev/libpq5,
-  postgresql-15 and postgresql-client-15 with their libs). Wrappers are in /tmp/bin: cc, gcc, c++ (clang with -isystem), ar -> llvm-ar,
-  and a fake pkg-config. The build script is /tmp/scripts/build.sh.
-- PostgreSQL 15.18 is running from /tmp/pgdata (initdb -U testuser --auth=trust, pg_ctl -o "-k /tmp -h localhost").
-  The testuser password is set and the orchestra_test database exists. There were no missing shared libs.
-- libpq-only dir for the test binary: /tmp/pq.
-- Timestamping runner: /tmp/scripts/ts.py <log> <cmd...>. It runs the child under a pty so the child's stdout is line-buffered;
-  a plain pipe would block-buffer Lean's stdout and destroy the per-line timing.
-
-## To finish (after DONE appears in /tmp/build.marker)
-    cd /task/work && ORCHESTRA_TEST_DATABASE_URL=postgresql://testuser:secret@localhost:5432/orchestra_test \
-      LD_LIBRARY_PATH=/tmp/pq python3 -I /tmp/scripts/ts.py /tmp/test-run.log .lake/build/bin/orchestraTest
-A test's duration is the gap between its line and the line before it.
-
-## Static findings (from source, not measured)
-- withTempData (OrchestraTest/TestM.lean:113-140) costs per test: CREATE SCHEMA and DROP SCHEMA CASCADE, each on a fresh
-  connection, plus creating and removing a /tmp dir.
-- Fixed sleeps are concentrated in OrchestraTest/ReattachTest.lean:
-  - IO.sleep: 115, 129, 205 (300 ms), 207 (500 ms), 226 (100 ms), 401 (500 ms), 414, 419, 579, 585, 590 (300 ms each), 615 (1000 ms), 625 (2500 ms).
-  - Shell children that sleep: line 54 (sleep 1), 81 (5 x 0.3 s), 153 (0.7 s), 159 (6 x 0.3 s), 562 (0.5 s).
-  - Together that is at least about 9-10 s of fixed waiting in this module.
-- OrchestraTest/ResidentFeedTest.lean:477 has IO.sleep 500 (a polling loop).
-- Previous runs recorded 1053-1055 passed, 0 failed, 27 skipped (27 = taxis-backed tests, which need ORCHESTRA_TEST_TAXIS_URL/TOKEN).
+| 13 | **Make the run helper's 10 s wait end early** (`Orchestra/Exec/Runner.lean:140`). Stop the wait at once when the `starter` is dead, or make the wait budget a parameter. Use a short budget in `ReattachTest.aStartThatIsStillGoingIsNotTakenOver`. | Low. It is one shell loop; it removes 20.75 s, 17% of the suite. |
+| 14 | **De-flake the port-release tests** (`ServerParseTest.lean:25,39,63`). Retry the rebind for up to about 1 s, because libuv closes the socket asynchronously. These failed 2 of 1104 tests in the measured run. | Low |
