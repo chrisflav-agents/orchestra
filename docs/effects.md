@@ -903,6 +903,17 @@ move. `Kleis.c` holds the generic functions and their specialisation at `KleisT 
 other. The whole-build difference is this machine's noise (master was built first, with colder
 caches); the per-module times did not move beyond it. The binaries grow by under 6 KB.
 
+### 6.7 Phase 5c
+
+Not measured to completion. The sandbox was badly overloaded: `lake build Orchestra` from an empty
+`.lake/build` took 2566 s on master (about 15 times §6.6's 165 s), and the branch's build did not
+finish within the session. The master side for a later comparison: generated C of all of
+`Orchestra/` 40.38 MB; `Identity` / `ApiClient` / `TaskRunner` / `Kleis` 0.31 / 0.34 / 1.94 /
+0.64 MB; `orchestrad` 135,019,256 B, `orchestra` 130,257,848 B. The expected shape is that of
+phases 3 and 4 (§6.2, §6.3): the identity and client functions are generic with no `IO` wrapper, so
+their callers (`TaskRunner`, `Interactive`, `Dashboard`, `Daemon`, `Listener`, `Resident.Zulip`)
+each hold an `IO` specialisation of the few functions they call.
+
 ## 7. Migration plan
 
 PR-sized phases, ordered by test value and then by risk. Each phase adds its classes, the `IO`
