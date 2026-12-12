@@ -1453,11 +1453,9 @@ it is not resumed now; the next start removes the pod and resumes it"
                 (onError := fun e =>
                   IO.eprintln s!"  Listener '{name}': failed to load workflow: {e}")
             else
-              -- Single-task mode: enqueue a QueueEntry as before.
-              let qentry ← Listener.buildQueueEntry liveCfg.action vars (some name)
-              Queue.saveEntry qentry
-              noteDispatch
-              IO.println s!"  Listener '{name}': queued entry {qentry.id}"
+              -- Single-task mode: enqueue a QueueEntry as before. Counted before the entry is
+              -- queued (`Listener.dispatchQueued`), so a failed write of the stamp queues nothing.
+              Listener.dispatchQueued name liveCfg.rateLimits liveCfg.action vars IO.println
           Listener.runTick name liveCfg IO.println
             (fun state => Listener.pollSourceIO liveCfg.source state
               appConfig.patFor

@@ -368,6 +368,41 @@ def dispatchConcert_aStampThatCannotBeWrittenLeavesNoRunBehind : Test := do
   TestM.assertEqual (old.concertRuns.map (·.status)) #["running"]
   TestM.assertEqual (started old) [] (msg := "the old shape left a run nobody would finish")
 
+/-- The single-task dispatch as the daemon makes it since the entry is queued after the count
+    (`dispatchQueued`). -/
+private def queuedDispatch (eventId : String) (_ : List (String × String)) :
+    StateT TickState Fake.M Unit :=
+  dispatchQueued name oneAnHour { promptTemplate := "", upstream := "up/widget"
+                                  fork := "me/widget" } [("event", eventId)] say
+
+/-- The shape it had before: the entry queued, then the dispatch counted. -/
+private def queuedBeforeTheCount (eventId : String) (_ : List (String × String)) :
+    StateT TickState Fake.M Unit := do
+  let entry ← buildQueueEntry { promptTemplate := "", upstream := "up/widget"
+                                fork := "me/widget" } [("event", eventId)] (some name)
+  Queue.saveEntry entry
+  noteDispatch name oneAnHour
+
+@[test]
+def dispatchQueued_aStampThatCannotBeWrittenQueuesTheEntryOnce : Test := do
+  let w : Fake.World := { epoch := t0, failListenerWrites := 1 }
+  let (r, w1) := Fake.run (runTick name cfg say (pollOf ["a"]) queuedDispatch) w
+  TestM.assert (match r with | .error _ => true | .ok _ => false) "the tick throws"
+  TestM.assertEqual w1.queueEntries.size 0 (msg := "nothing queued that was not counted")
+  let (_, w2) ← runFake (do Fake.advance 60; runTick name cfg say (pollOf ["a"]) queuedDispatch)
+    { w1 with log := #[] }
+  TestM.assertEqual (w2.queueEntries.map (·.id)) #["id-100002"]
+    (msg := "the next tick queues it, once")
+  TestM.assertEqual (w2.queueEntries.map (·.listener_name)) #[some name]
+  TestM.assertEqual (stateIn w2).processedIds #["a"]
+  TestM.assertEqual (stateIn w2).dispatches.size 1
+  TestM.assert (w2.log.contains s!"say:  Listener '{name}': queued entry id-100002") "said so"
+  -- Before: the entry was queued, the count failed, and the event offered again queued another.
+  let (_, old1) := Fake.run (runTick name cfg say (pollOf ["a"]) queuedBeforeTheCount) w
+  let (_, old2) := Fake.run (do Fake.advance 60; runTick name cfg say (pollOf ["a"]) queuedBeforeTheCount)
+    old1
+  TestM.assertEqual old2.queueEntries.size 2 (msg := "the old shape queued the event twice")
+
 /-! ## `PollT`: a PAT per repository -/
 
 /-- Commands that answer with the token they were handed, and log it. -/

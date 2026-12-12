@@ -1153,10 +1153,15 @@ def renderTemplate (template : String) (vars : List (String × String)) : String
 
 -- Queue entry builder
 
-def buildQueueEntry (action : ActionConfig) (vars : List (String × String))
-    (listenerName : Option String := none) : IO Queue.QueueEntry := do
-  let id        ← TaskStore.generateId
-  let createdAt ← TaskStore.currentIso8601
+/-- The queue entry a single-task action queues for an event with variables `vars`.
+
+    `createdAt` was `TaskStore.currentIso8601`, `date -u` in the format `secsToIso8601` writes, of
+    the same second; it is the clock's now, as in `buildRoleEntry`. -/
+def buildQueueEntry [Monad m] [MonadExceptOf IO.Error m] [MonadIdGen m] [MonadClock m]
+    [MonadLogger m] (action : ActionConfig) (vars : List (String × String))
+    (listenerName : Option String := none) : m Queue.QueueEntry := do
+  let id        ← freshId
+  let createdAt := Usage.secsToIso8601 (← Usage.nowEpoch)
   let prompt    := renderTemplate action.promptTemplate vars
   -- Only the numbers and the repositories, in one pass (`seriesVars` says why).
   let series    := action.series.map (renderRestricted · vars seriesVars)
@@ -1175,9 +1180,12 @@ def buildQueueEntry (action : ActionConfig) (vars : List (String × String))
   -- tracker — and the task it queues runs in a scratch workspace. Every GitHub event source
   -- supplies both variables, so this is reachable only from a listener that genuinely has no
   -- repository to hand, never from one whose event lost it on the way.
+  let parse (s : String) : m Repository := match Repository.parse s with
+    | .ok r => pure r
+    | .error e => throwThe IO.Error (.userError e)
   let repo ← if upstreamStr.isEmpty && forkStr.isEmpty then pure none else do
-    let upstream ← IO.ofExcept (Repository.parse upstreamStr)
-    let fork     ← IO.ofExcept (Repository.parse forkStr)
+    let upstream ← parse upstreamStr
+    let fork     ← parse forkStr
     pure (some { upstream, fork : RepoPair })
   -- Resolve issue_number: prefer the explicit template field from the action config;
   -- fall back to the `issue_number` variable supplied by the event source.
@@ -1185,7 +1193,7 @@ def buildQueueEntry (action : ActionConfig) (vars : List (String × String))
     match action.issueNumber with
     | some tmpl => (renderTemplate tmpl vars).toNat?
     | none      => vars.find? (fun p => p.1 == "issue_number") |>.map (·.2) |>.bind (·.toNat?)
-  IO.eprintln s!"[listener] buildQueueEntry: model={repr action.model} budget={repr action.budget} agent={repr action.agent} priority={action.priority}"
+  logLine s!"[listener] buildQueueEntry: model={repr action.model} budget={repr action.budget} agent={repr action.agent} priority={action.priority}"
   return {
     id, createdAt, status := .pending,
     repo
@@ -1213,6 +1221,24 @@ def buildQueueEntry (action : ActionConfig) (vars : List (String × String))
     executionImage := action.executionImage
     listenerName
   }
+
+/-- The daemon's single-task dispatch of listener `name`: build the action's entry for the
+    event's `vars`, count the dispatch, then queue the entry, and `say` so. Throws what those
+    throw, which ends the tick.
+
+    The count comes before the entry, as in `dispatchConcert`. Queued first, an entry whose count
+    then failed to be written was queued again on the next tick, which is offered the same event:
+    the event is marked processed only when the tick ends well. Counted first, a failed count
+    queues nothing, and a failed queue write leaves one dispatch counted that did not happen,
+    which holds the next one back rather than letting one more through. -/
+def dispatchQueued [Monad m] [MonadExceptOf IO.Error m] [MonadIdGen m] [MonadClock m]
+    [MonadLogger m] [MonadListenerStore m] [MonadQueueStore m] (name : String)
+    (limits : List RateLimit) (action : ActionConfig) (vars : List (String × String))
+    (say : String → m Unit) : StateT TickState m Unit := do
+  let entry ← buildQueueEntry action vars (some name)
+  noteDispatch name limits
+  Queue.saveEntry entry
+  say s!"  Listener '{name}': queued entry {entry.id}"
 
 /-- What one event becomes in a resident's inbox when the action names `deliver_to`: the source
     (`listener:<name>`), the event id it is deduplicated by, whether it is trusted, and the payload

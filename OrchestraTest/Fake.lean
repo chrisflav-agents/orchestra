@@ -8,7 +8,8 @@ import Orchestra.Effects
 that the clock is a field, the store is two arrays, the probe answers from a script and records
 what it was sent, GitHub records the pull requests, merges, labels and comments it was asked
 for instead of making them, the queue is three arrays and a list, the task records, run states and listener states are
-arrays too, ids are counted, and a logged line is kept rather than printed. Nothing here touches the
+arrays too, ids are counted, kleis answers from a script by endpoint, and a logged line is kept
+rather than printed. Nothing here touches the
 network, the database or the real time, so a test built on it needs no `withTempData`, cannot
 flake on timing, and can reach states (a 429 with a given `retry-after`, a clock five minutes on,
 a history write that fails) the `IO` instances give no handle on. See `docs/effects.md`.
@@ -83,6 +84,16 @@ structure CreatedRepo where
   description : String
   isPrivate : Bool
   autoInit : Bool
+deriving BEq, Repr
+
+/-- One request the fake kleis was sent. -/
+structure KleisCall where
+  /-- The endpoint, `/.kleis/v1/…`. -/
+  path : String
+  /-- The task token it was sent as the bearer of; `none` for the issuer credential. -/
+  bearer : Option String
+  /-- The JSON body of a POST; empty for a GET. -/
+  body : String
 deriving BEq, Repr
 
 /-- Everything the effects can see or change. -/
@@ -195,6 +206,13 @@ structure World where
   knownForks : Array (Repository × Repository) := #[]
   /-- How many ids have been minted; the next is `id-{100001 + idsMinted}`. -/
   idsMinted : Nat := 0
+  /-- kleis's answers, by endpoint: a request takes the first answer listed for its path. A
+      request with none left throws, as one to an unreachable kleis does. Headers are ignored. -/
+  kleisAnswers : List (String × ProbeAnswer) := []
+  /-- Every request kleis was sent, oldest first. -/
+  kleisCalls : Array KleisCall := #[]
+  /-- `secrets.json`, as `(key, value)`. -/
+  secrets : List (String × String) := []
 
 /-- The fake monad. -/
 abbrev M := EStateM IO.Error World
@@ -545,5 +563,31 @@ instance : MonadRoleConfig M where
     let own := (w.projectRoles.lookup pid.val).getD #[]
     return own ++ w.globalRoles.filter fun g => !own.any (·.name == g.name)
   globalRoles := return (← get).globalRoles
+
+/-! ### kleis and the secrets -/
+
+/-- The first answer scripted for `path`, and the script without it. -/
+private def takeAnswer (path : String) :
+    List (String × ProbeAnswer) → Option (ProbeAnswer × List (String × ProbeAnswer))
+  | [] => none
+  | (p, a) :: rest =>
+    if p == path then some (a, rest) else (takeAnswer path rest).map fun (b, r) => (b, (p, a) :: r)
+
+/-- Record `call`, and answer it with the first answer scripted for its path. -/
+private def kleisRequest (call : KleisCall) : M (Nat × String) := do
+  modify fun w => { w with kleisCalls := w.kleisCalls.push call }
+  let some (answer, rest) := takeAnswer call.path (← get).kleisAnswers
+    | throw (IO.userError s!"fake kleis: no answer scripted for {call.path}")
+  modify fun w => { w with kleisAnswers := rest }
+  match answer with
+  | .respond status _ body => return (status, body)
+  | .fail msg              => throw (IO.userError msg)
+
+instance : MonadKleis M where
+  kleisPost _ path body := kleisRequest { path, bearer := none, body }
+  kleisGet _ path token := kleisRequest { path, bearer := some token, body := "" }
+
+instance : MonadSecrets M where
+  operatorSecrets := return (← get).secrets
 
 end Orchestra.Fake

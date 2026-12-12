@@ -41,6 +41,7 @@ import OrchestraTest.QueueEffectsTest
 import OrchestraTest.ListenerEffectsTest
 import OrchestraTest.ListenerPollTest
 import OrchestraTest.TaskEffectsTest
+import OrchestraTest.KleisEffectsTest
 import OrchestraTest.DashboardTest
 import OrchestraTest.OidcTest
 import OrchestraTest.GoalTest

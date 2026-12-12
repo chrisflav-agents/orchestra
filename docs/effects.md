@@ -5,7 +5,8 @@ happen, the design of the classes that replace `IO`, the rules for new code, and
 migration plan. It also records what the slices done so far showed: usage tracking (phase 1,
 #253), the GitHub PR path (phase 2, #254), the queue store (phase 3, #255), the task, run-state
 and listener stores with the listener's tick (phase 4, #256), the listener's polling (phase 4b,
-#257) and where a task pushes, with the entries a dispatch queues (phase 5).
+#257), where a task pushes, with the entries a dispatch queues (phase 5, #258), and a task's kleis
+token (phase 5b).
 Verification and `Lawful` classes are out of scope here; the last section says where they would
 attach.
 
@@ -15,7 +16,7 @@ attach.
 2. [Survey: where the effects are](#2-survey-where-the-effects-are)
 3. [The design](#3-the-design)
 4. [Interaction with what is already there](#4-interaction-with-what-is-already-there)
-5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks)
+5. [The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis](#5-the-slices-usage-tracking-the-pr-path-the-queue-tasks-and-listeners-polling-forks-kleis)
 6. [Cost: build time and specialisation](#6-cost-build-time-and-specialisation)
 7. [Migration plan](#7-migration-plan)
 8. [Rules for new code](#8-rules-for-new-code)
@@ -199,6 +200,8 @@ preserved by construction. For the slice:
 | `MonadTaxisRead` | `Orchestra/Effects/TaxisRead.lean` | `Project.loadProject`, `loadIssues`, `loadIssue`, `loadComments`, `issuesWithLabel`, `renderCommentThread`, `renderContextNotesForPrompt` |
 | `MonadIdGen` | `Orchestra/Effects/IdGen.lean` | `uniqueToken`, which `TaskStore.generateId` is |
 | `MonadRoleConfig` | `Orchestra/Effects/RoleConfig.lean` | `Project.loadAllRoles`, `loadGlobalRoles` |
+| `MonadKleis` | `Orchestra/Effects/Kleis.lean` | `Kleis`'s `postAdmin` (with `issuerCredential`) and `getAsBearer`, one request to kleis's own API each |
+| `MonadSecrets` | `Orchestra/Effects/Secrets.lean` | `loadSecrets` |
 
 ### 3.6 Test instances: a fake world
 
@@ -217,7 +220,9 @@ preserved by construction. For the slice:
   answers with. Phase 4b added a listener's view: `gitHubPages` answers reads by endpoint,
   `gitHubGets` and `reactions` record them, `mergedPrs`, and taxis as `projects`, `issues`,
   `issueComments` and `labelSets`. Phase 5 added the App's say on forks: `pushAccess` answers,
-  `pushProbes`, `forksMade` and `knownForks` record;
+  `pushProbes`, `forksMade` and `knownForks` record. Phase 5b added kleis: `kleisAnswers` answers
+  by endpoint, `kleisCalls` records each request with its bearer and body, and `secrets` is
+  `secrets.json`;
 - **ids**: counted (`idsMinted`), so a test knows the id the next record gets;
 - **callbacks the test writes**: where the generic code takes the part that stays `IO` as an
   argument (`Listener.runTick`'s poll and dispatch, §5.5), the test passes a `Fake.M` function
@@ -303,7 +308,7 @@ no longer needs its override for the tests that move to the fake world. Removing
 last step of the plan (§7). They stay until then, because the `withTempData` tests of the `IO`
 instances still use them.
 
-## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks
+## 5. The slices: usage tracking, the PR path, the queue, tasks and listeners, polling, forks, kleis
 
 ### 5.1 Why `Usage`
 
@@ -641,6 +646,61 @@ As a check, moving `Queue.saveConcertRun` back ahead of the count in `dispatchCo
 `rememberFork` from `resolveForkWith` fails `resolve_successIsRememberedAndFailureIsNot`, and
 nothing else.
 
+### 5.8 Phase 5b: a task's kleis token
+
+The plan's phase 5b listed every credential a task is launched with: kleis, identities, API
+clients, and `TaskRunner`'s preparation around them. That is again several subsystems, so it is
+split as phases 4 and 5 were: this phase does kleis, and phase 5c the identity and API client
+records and `TaskRunner`'s preparation (§7).
+
+- **Classes.** `MonadKleis` is one request to kleis's own API: `kleisPost` with the issuer
+  credential (`/tokens`, `/derive`, `/revoke`), `kleisGet` as the bearer of a task token
+  (`/setup`, `/card`). Each answers kleis's status and body unread; reading them (the error kleis
+  gave, a malformed answer, a token without a revocation id refused) is the decision code, so the
+  fake runs it (§3.2). The `IO` instance is `postAdmin` and `getAsBearer`, moved from
+  `Orchestra.Kleis` to `Orchestra.Effects.Kleis` unchanged, with `issuerCredential` and `base`.
+  `MonadSecrets` reads `secrets.json` (`loadSecrets`), which a task's `kleis_token` reference is
+  looked up in at launch.
+- **The configuration is an argument, not a reader.** `kleisPost cfg path body`, where the PR path
+  has `AppT` (§7.1). `KleisConfig` is more than the credential: the decision reads its TTL, grants
+  and default spec, and whether there is a kleis at all (`AppConfig.kleis` set or not) is one of
+  the decisions `prepareFor` makes, so a `KleisT` would be entered with the value the code is
+  also handed. This is `MonadUsageProbe`'s shape, which takes its token; the constraint still says
+  which functions talk to kleis, and a function without it cannot.
+- **Generic.** `Kleis.mint`, `revoke`, `revokeId`, `derive`, `fetchSetup`, `fetchCard`, `prepare`
+  (derive, setup, card, and the revoke when either of the last two fails), `resolve` and
+  `prepareFor` (which source, refusing what it cannot honour). Their types changed from `IO` to
+  `m`, and nothing else: every caller (`TaskRunner`, `Interactive`, `Daemon`, `Main`, the Zulip
+  feed) still calls them in `IO`, through the instance. `throw` became `throwThe IO.Error` and
+  `IO.ofExcept` a `match`, which at `IO` are what they were (§4.2).
+- **The single-task dispatch counts before it queues.** Phase 5's review found that the daemon's
+  single-task dispatch saved the queue entry, then counted the dispatch. When the count's write
+  failed, the tick ended with the entry queued and the event not marked processed, so the next
+  tick queued it again. `Listener.dispatchQueued` builds the entry, counts, and queues, as
+  `dispatchConcert` records its run after the count; a failed queue write leaves a dispatch
+  counted that did not happen, which holds the next one back. `buildQueueEntry` is generic for
+  it, with `freshId` and the clock as `buildRoleEntry` has (§5.7; `createdAt` is the same string).
+  The two role dispatchers have the same order and are left as they are: with a pre-claim, the
+  claim is held by the entry's id before either write, and counting first would leave the issue
+  claimed by an entry that was never queued.
+- **Tests.** `KleisEffectsTest` has ten: `prepare` derives with the issuer credential and reads
+  the setup as the token; the card comes from the setup, else the derive, else `/card`; a refused
+  setup, an unreachable `/card` and a setup that sets `PATH` each revoke the derived token, and a
+  revoke that fails too does not hide why; a refused derive asks nothing else; `prepareFor`'s
+  derive carries the role's spec over the default, the TTL, the bearer, the narrowings and the
+  read-only facts; a task's token reference is looked up in the secrets at launch, and a missing
+  secret asks kleis nothing; the identity's token beats a role's spec, and a record whose token is
+  gone is refused; the legacy path asks kleis nothing; the legacy mint names the grants and
+  refuses a token without a revocation id; a revoke kleis answers 404 is done, a 500 throws, and
+  an empty revocation id asks nothing. `ListenerPollTest` has one more: a single-task dispatch
+  whose count fails queues nothing, and the next tick queues the entry once (the old shape, kept
+  in the test, queued it twice).
+
+As a check, moving `Queue.saveEntry` back ahead of `noteDispatch` in `dispatchQueued` fails
+`dispatchQueued_aStampThatCannotBeWrittenQueuesTheEntryOnce`, and nothing else; and dropping the
+revoke from `prepare`'s `catch` fails `prepare_aFailureAfterTheDeriveRevokesTheToken`, and
+nothing else.
+
 ## 6. Cost: build time and specialisation
 
 Measured in the sandbox (16 cores, Lean v4.31.0) on master and on this branch. The wall-clock
@@ -820,8 +880,9 @@ them. Each phase must leave the full suite green with no behaviour change.
 | **3** (done, #255) | the queue store: `Queue`'s load/save/put-back/cancel cascade, the startup sweep, concert runs | `MonadQueueRead`, `MonadQueueStore` | put-back holds through the row, claim order, `cancelDependents`, the stale-running sweep and its interrupted list, status history, without PostgreSQL, against a fake clock (§5.4) |
 | **4** (done, #256) | tasks, run state, listener state; the listener's tick around poll and dispatch; the queue functions that read task records (`markTaskUnfinished`, `reconcileStaleTaskRecords`, `chainPrompts`, `sessionOwner`) | `MonadTaskRead`, `MonadTaskStore`, `MonadRunStateStore`, `MonadListenerStore` | deduplication across restarts, rate limits holding and releasing events, the cursor of a time-paged source, a tick dying mid-way, the startup repair of task records, session lookup along a resume chain (§5.5) |
 | **4b** (done, #257) | the listener's polling: `pollSource`'s GitHub reads and reactions, the dispatchers' taxis and role reads, `classifyReview`'s `isPrMerged` | `MonadGitHubPoll` (a PAT per repository, in `PollT`), `MonadTaxisRead`, `MonadRoleConfig` | a listener seeing scripted GitHub/taxis events: authorisation, triggers, labels, reactions, the dispatchers' review split and caps (§5.6) |
-| **5** (done, this PR) | where a task pushes: fork resolution and its memory; the entries the dispatchers queue (`buildRoleEntry`, the merger, the reviewer); the concert run recorded after the count | `MonadIdGen`; `MonadGitHubApp` grows `canPush`, `forkInto` and the fork memory; `MonadTaxisRead` grows the prompt's thread and notes | fork resolution against a fake App, without `resolveForkWith`'s `IO` callbacks; a role entry's fork, id, stamp and prompt; the merger refused where the App cannot push (§5.7) |
-| **5b** | credentials for a task: kleis minting, identities, API clients; `TaskRunner`'s preparation up to the sandbox launch, including the installation fallback and `enqueueTaskImpl` | `MonadKleis`, `MonadIdentityStore`, `MonadApiClientStore`; `MonadGitHubApp` grows the installation lookup | which credential a task gets, minting and revoking, auth-source resolution, without kleis or files; installation fallback (`InstallationFallbackTest` without a real App) |
+| **5** (done, #258) | where a task pushes: fork resolution and its memory; the entries the dispatchers queue (`buildRoleEntry`, the merger, the reviewer); the concert run recorded after the count | `MonadIdGen`; `MonadGitHubApp` grows `canPush`, `forkInto` and the fork memory; `MonadTaxisRead` grows the prompt's thread and notes | fork resolution against a fake App, without `resolveForkWith`'s `IO` callbacks; a role entry's fork, id, stamp and prompt; the merger refused where the App cannot push (§5.7) |
+| **5b** (done, this PR) | a task's kleis token: minting, deriving from a source, the setup and the card, revoking, resolving a task's token reference; the daemon's single-task dispatch counted before it queues | `MonadKleis`, `MonadSecrets` | which token a task gets and from which source, with which facts and narrowings; a token revoked when what follows its derive fails; a dispatch whose count fails queues nothing (§5.8) |
+| **5c** | the rest of a task's credentials: identities, API clients; `TaskRunner`'s preparation up to the sandbox launch, including the installation fallback and `enqueueTaskImpl`; the Zulip feed's token | `MonadIdentityStore`, `MonadApiClientStore`; `MonadGitHubApp` grows the installation lookup | which identity and API client a task runs as, without files; installation fallback (`InstallationFallbackTest` without a real App) |
 | **6** | the daemon's decisions (`resolve`, claim including `Queue.claimDecision`'s callbacks, finish, put back), `Queue.resumeInterrupted`, config reload, interactive store, resident schedule/inbox/watch; read-only dashboard handlers | `MonadConfig` (reload only), `MonadInteractiveStore`, `MonadResidentStore` | daemon scenarios ("a source hits its limit mid-run, the entry is put back and resumes on another") as pure tests |
 | **7** | clean-up: remove the `*Override` refs that no remaining test uses; possibly a `MonadGit` at command level for `Repo` if a phase found it worthwhile | — | — |
 
@@ -833,9 +894,10 @@ the most concurrent modules, and their decision logic should only move once the 
 are already generic.
 
 After phase 5 the listener's dispatchers are generic up to the claim and the queue write the
-daemon makes around them, and a task's push target is decided against a fake App. Phase 5b is
-next: the credentials a task is launched with, and `TaskRunner`'s preparation, which now finds
-fork resolution and id minting already generic.
+daemon makes around them, and a task's push target is decided against a fake App. After phase 5b
+a task's kleis token is decided and obtained against a fake kleis. Phase 5c is next: the identity
+and API client records a task's credentials are read from, and `TaskRunner`'s preparation, which
+now finds fork resolution, id minting and the kleis token already generic.
 
 ### 7.1 Where the credential lives (decided in phase 2)
 
@@ -868,7 +930,9 @@ What it costs and what it does not settle:
 - Tokens the App mints and hands on (`refresh_token`'s answer, `create_repository`'s push token)
   are plain strings once minted, as before. Using them is the agent's business, not orchestra's.
 - `TaskRunner` still calls the `GitHub` helpers with a token argument in `IO` to prepare a task.
-  Those calls move in phase 5b; its merger hook asks `canPush` since phase 5.
+  Those calls move in phase 5c; its merger hook asks `canPush` since phase 5.
+- kleis's issuer credential is the exception (phase 5b, §5.8): `MonadKleis`'s operations take the
+  `KleisConfig`, as `MonadUsageProbe` takes its token, and there is an `IO` instance.
 
 ## 8. Rules for new code
 
